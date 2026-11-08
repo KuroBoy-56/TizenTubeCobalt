@@ -198,6 +198,9 @@ android_library("cobalt_apk_java") {
 
 android_assets("coat_assets") {
   sources = [
+    # YouTube Mod: the Android Developer Console's ownership snippet (empty unless the build's
+    # ADI_REGISTRATION secret fills it), at assets/adi-registration.properties in the APK.
+    "apk/app/src/app/assets/adi-registration.properties",
     "apk/app/src/app/assets/not_empty.txt",
     "apk/app/src/app/assets/test/not_empty.txt",
     "apk/app/src/app/assets/web/cobalt_logo_1024.png",
@@ -269,8 +272,8 @@ android_apk("cobalt_apk") {
   shared_libraries = [ ":libchrobalt" ]
   srcjar_deps = [ ":libchrobalt__jni_registration" ]
   include_size_info = is_official_build
-  version_code = "205"
-  version_name = "2.0.5"
+  version_code = "206"
+  version_name = "2.0.6"
   keystore_path = "../../../../.android/debug.keystore"
   keystore_name = "androiddebugkey"
   keystore_password = "android"

@@ -30,6 +30,9 @@ inputs:
   firma_key_password:
     description: "Contraseña de la llave (si falta, la misma del .jks)."
     default: ''
+  adi_registration:
+    description: "El snippet de la Android Developer Console para registrar el paquete (assets/adi-registration.properties)."
+    default: ''
 outputs:
   timed_out:
     description: "true si ninja se detuvo en el checkpoint de tiempo (falta compilar)."
@@ -119,8 +122,19 @@ runs:
           FIRMA_PASSWORD: ${{ inputs.firma_password }}
           FIRMA_ALIAS: ${{ inputs.firma_alias }}
           FIRMA_KEY_PASSWORD: ${{ inputs.firma_key_password }}
+          ADI_REGISTRATION: ${{ inputs.adi_registration }}
         run: |
           cd cobalt/src
+
+          # Registro del paquete en la Android Developer Console (verificación de desarrollador):
+          # el snippet de la consola va en assets/adi-registration.properties y el APK firmado
+          # con la llave fija se sube allí para demostrar que la llave es del dueño.
+          if [ -n "$ADI_REGISTRATION" ]; then
+            printf '%s\n' "$ADI_REGISTRATION" | tr -d '\r' > cobalt/android/apk/app/src/app/assets/adi-registration.properties
+            echo "✅ Snippet de la Android Developer Console incluido en assets/adi-registration.properties."
+          else
+            echo "Sin secreto ADI_REGISTRATION: assets/adi-registration.properties va vacío."
+          fi
           
           # Configurar sccache para que use nuestra carpeta local
           export SCCACHE_DIR=~/.cache/sccache

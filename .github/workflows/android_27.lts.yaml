@@ -46,6 +46,7 @@ jobs:
       firma_password: ${{ secrets.FIRMA_PASSWORD }}
       firma_alias: ${{ secrets.FIRMA_ALIAS }}
       firma_key_password: ${{ secrets.FIRMA_KEY_PASSWORD }}
+      adi_registration: ${{ secrets.ADI_REGISTRATION }}
 
   # Publica la APK como Release (enlace fijo: releases/latest/download/YouTubeModTV.apk) solo si
   # se pide al lanzarlo a mano (publish_release); si no, la APK queda solo como artefacto.

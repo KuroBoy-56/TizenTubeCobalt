@@ -29,6 +29,8 @@ on:
         required: false
       firma_key_password:
         required: false
+      adi_registration:
+        required: false
     outputs:
       timed_out:
         description: 'true si la compilación se detuvo por tiempo y debe continuar.'
@@ -193,6 +195,7 @@ jobs:
           firma_password: ${{ secrets.firma_password }}
           firma_alias: ${{ secrets.firma_alias }}
           firma_key_password: ${{ secrets.firma_key_password }}
+          adi_registration: ${{ secrets.adi_registration }}
 
       - name: Release Package
         if:  (matrix.config == 'qa' || matrix.config == 'gold')
