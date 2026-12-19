@@ -279,22 +279,42 @@
     });
 
     // --- PANEL: DOS SERVIDORES ---
-    // Sin conexion, un error HTTP o una respuesta que no es JSON prueban el segundo servidor.
-    // cb({code, body, json}); code 0 = sin conexion.
+    // Una respuesta de autenticación válida termina la consulta, incluso si deniega el acceso.
+    // Los fallos de transporte y las respuestas inválidas prueban el servidor de respaldo.
     function panelRequest(method, endpoint, params, cb) {
         var query = [];
         for (var k in params) {
             if (params.hasOwnProperty(k)) query.push(encodeURIComponent(k) + '=' + encodeURIComponent(params[k]));
         }
         query = query.join('&');
+        var attempts = [];
+        var primaryFailure = null;
 
         function attempt(base, isFallback) {
             var done = false;
             function finish(res) {
                 if (done) return;
                 done = true;
-                if ((res.code !== 200 || !res.json) && !isFallback) attempt(FALLBACK_API_BASE, true);
-                else cb(res);
+                if (endpoint === 'player_api.php' && res.json) {
+                    var info = res.json.user_info;
+                    var auth = info && String(info.auth);
+                    if (auth !== '0' && auth !== '1') res.json = null;
+                }
+                var valid = res.code === 200 && res.json !== null;
+                attempts.push({
+                    server: isFallback ? 'Servidor de respaldo' : 'Servidor principal',
+                    result: res.error || ('HTTP ' + res.code + (res.code === 200 && !valid ? ', respuesta inválida' : ''))
+                });
+                if (!valid && !isFallback) {
+                    primaryFailure = res;
+                    attempt(FALLBACK_API_BASE, true);
+                    return;
+                }
+                if (!valid && res.code === 0 && primaryFailure && primaryFailure.code > 0) {
+                    res = primaryFailure;
+                }
+                res.attempts = attempts;
+                cb(res);
             }
             try {
                 var url = base + endpoint;
@@ -306,14 +326,20 @@
                 xhr.onload = function() {
                     var json = null;
                     try { json = JSON.parse(xhr.responseText); } catch (e) {}
-                    finish({ code: xhr.status, body: xhr.responseText || '', json: (json && typeof json === 'object') ? json : null });
+                    finish({ code: xhr.status, json: json && typeof json === 'object' && !Array.isArray(json) ? json : null });
                 };
-                xhr.onerror = xhr.ontimeout = function() {
-                    finish({ code: 0, body: '', json: null });
+                xhr.onerror = function() {
+                    finish({ code: 0, json: null, error: 'Sin respuesta HTTP' });
+                };
+                xhr.ontimeout = function() {
+                    finish({ code: 0, json: null, error: 'Tiempo de espera agotado' });
+                };
+                xhr.onabort = function() {
+                    finish({ code: 0, json: null, error: 'Solicitud cancelada' });
                 };
                 xhr.send(method === 'POST' ? query : null);
             } catch (e) {
-                finish({ code: 0, body: String(e), json: null });
+                finish({ code: 0, json: null, error: 'No se pudo iniciar la solicitud' });
             }
         }
         attempt(PRIMARY_API_BASE, false);
@@ -353,9 +379,10 @@
     }
 
     function interpretLogin(r) {
-        // Lo que respondio el panel, para el reporte de errores (primeros 1500 caracteres).
-        var detail = 'HTTP ' + r.code + '\nRespuesta: ' + String(r.body || '').slice(0, 1500);
-        if (r.code <= 0) return { status: 'error', message: 'Error de red: revisa tu conexión', detail: detail };
+        var detail = r.attempts.map(function(attempt) {
+            return attempt.server + ' — ' + attempt.result;
+        }).join('\n');
+        if (r.code <= 0) return { status: 'error', message: 'Error de red: no se pudo contactar con el panel', detail: detail };
         if (r.code !== 200) return { status: 'error', message: 'Error del servidor: ' + r.code, detail: detail };
         var ui = r.json && r.json.user_info;
         if (!ui || typeof ui !== 'object') return { status: 'error', message: 'Respuesta de servidor inválida', detail: detail };
