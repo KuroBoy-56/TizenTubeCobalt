@@ -232,42 +232,90 @@
     }
 
     // --- REPORTE DE ERRORES AL PANEL (log_error.php) ---
-    // log_error.php espera un JSON por php://input (no form-urlencoded) y guarda app_name,
-    // con el que identificamos que es la version TV.
-    var ERR_SENT = {};   // firmas ya enviadas (evita repetir el mismo error)
-    var ERR_COUNT = 0;   // tope por sesion para no inundar el panel
+    var ERR_SENT = {};
+    var ERR_COUNT = 0;
+    var PENDING_LOGIN_ERRORS_KEY = 'ytmod_pending_login_errors';
+    var PENDING_LOGIN_ERRORS_LIMIT = 8;
+    var pendingLoginErrors = [];
+    var sendingLoginError = false;
+    var loginReportRetry = null;
+    var loginReportDelay = 30000;
+    try {
+        var savedReports = JSON.parse(store(PENDING_LOGIN_ERRORS_KEY) || '[]');
+        if (Array.isArray(savedReports)) {
+            pendingLoginErrors = savedReports.filter(function(report) {
+                return report && (report.tipo === 'LOGIN_RED' || report.tipo === 'LOGIN_RESPUESTA');
+            }).slice(-PENDING_LOGIN_ERRORS_LIMIT);
+        }
+    } catch (e) {}
+
+    function persistLoginErrors() {
+        store(PENDING_LOGIN_ERRORS_KEY, pendingLoginErrors.length ? JSON.stringify(pendingLoginErrors) : null);
+    }
+
+    function flushLoginErrors() {
+        if (sendingLoginError || !pendingLoginErrors.length) return;
+        if (loginReportRetry !== null) {
+            clearTimeout(loginReportRetry);
+            loginReportRetry = null;
+        }
+        sendingLoginError = true;
+        panelRequest('POST', 'log_error.php', pendingLoginErrors[0], function(res) {
+            sendingLoginError = false;
+            if (res.valid) {
+                pendingLoginErrors.shift();
+                persistLoginErrors();
+                loginReportDelay = 30000;
+                flushLoginErrors();
+            } else {
+                loginReportRetry = setTimeout(flushLoginErrors, loginReportDelay);
+                loginReportDelay = Math.min(loginReportDelay * 2, 300000);
+            }
+        });
+    }
+
     function reportError(tipo, mensaje, stacktrace) {
         try {
             if (ERR_COUNT >= 50) return;
-            var sig = (tipo || '') + '|' + (mensaje || '').toString().slice(0, 200);
+            var isLogin = tipo === 'LOGIN_RED' || tipo === 'LOGIN_RESPUESTA';
+            var sig = (tipo || '') + '|' + String(mensaje || '').slice(0, 200);
+            if (isLogin) sig += '|' + String(stacktrace || '').slice(0, 500);
             if (ERR_SENT[sig]) return;
             ERR_SENT[sig] = 1;
             ERR_COUNT++;
 
-            var payload = JSON.stringify({
+            var payload = {
                 tipo: tipo || 'JS Error',
-                mensaje: (mensaje || '').toString().slice(0, 5000),
-                stacktrace: (stacktrace || '').toString().slice(0, 30000),
+                mensaje: String(mensaje || '').slice(0, 5000),
+                stacktrace: String(stacktrace || '').slice(0, 30000),
                 dispositivo: (typeof navigator !== 'undefined' && navigator.userAgent) || '',
                 version_app: appVersionName() + ' (' + appVersionCode() + ')',
                 app_name: 'YouTube Mod TV',
-                platform: 'android',
+                platform: 'androidtv',
                 mac: getDeviceMac()
-            });
-
-            function post(base, isFallback) {
-                var xhr = new XMLHttpRequest();
-                xhr.open('POST', base + 'log_error.php', true);
-                xhr.setRequestHeader('Content-Type', 'application/json');
-                xhr.timeout = 10000;
-                xhr.onerror = xhr.ontimeout = function() {
-                    if (!isFallback) post(FALLBACK_API_BASE, true);
-                };
-                xhr.send(payload);
+            };
+            if (!isLogin) {
+                panelRequest('POST', 'log_error.php', payload, function() {});
+                return;
             }
-            post(PRIMARY_API_BASE, false);
+
+            payload.stacktrace = 'Intento UTC: ' + new Date().toISOString() + '\n' + payload.stacktrace;
+            if (pendingLoginErrors.length >= PENDING_LOGIN_ERRORS_LIMIT) {
+                // No retirar el reporte que espera confirmación del panel.
+                pendingLoginErrors.splice(sendingLoginError ? 1 : 0, 1);
+            }
+            pendingLoginErrors.push(payload);
+            persistLoginErrors();
+            flushLoginErrors();
         } catch (e) { /* el reporte nunca debe romper la app */ }
     }
+
+    function reportLoginError(result) {
+        var tipo = result.transportError ? 'LOGIN_RED' : 'LOGIN_RESPUESTA';
+        reportError(tipo, result.message, result.detail);
+    }
+
+    window.addEventListener('online', flushLoginErrors);
 
     window.addEventListener('error', function(e) {
         if (!e || (!e.message && !e.error)) return; // ignora errores de recursos (img/script)
@@ -279,41 +327,64 @@
     });
 
     // --- PANEL: DOS SERVIDORES ---
-    // Sin conexion, un error HTTP o una respuesta que no es JSON prueban el segundo servidor.
-    // cb({code, body, json}); code 0 = sin conexion.
     function panelRequest(method, endpoint, params, cb) {
-        var query = [];
-        for (var k in params) {
-            if (params.hasOwnProperty(k)) query.push(encodeURIComponent(k) + '=' + encodeURIComponent(params[k]));
+        var isReport = endpoint === 'log_error.php';
+        var query = '';
+        if (!isReport) {
+            var fields = [];
+            for (var k in params) {
+                if (params.hasOwnProperty(k)) fields.push(encodeURIComponent(k) + '=' + encodeURIComponent(params[k]));
+            }
+            query = fields.join('&');
         }
-        query = query.join('&');
+        var attempts = [];
 
         function attempt(base, isFallback) {
             var done = false;
-            function finish(res) {
+            function finish(code, json, error) {
                 if (done) return;
                 done = true;
-                if ((res.code !== 200 || !res.json) && !isFallback) attempt(FALLBACK_API_BASE, true);
-                else cb(res);
+                var valid = code === 200 && !!json;
+                if (valid && endpoint === 'player_api.php') {
+                    var info = json.user_info;
+                    valid = !!info && (String(info.auth) === '0' || String(info.auth) === '1');
+                } else if (valid && isReport) {
+                    valid = json.status === 'success';
+                }
+                attempts.push({
+                    server: isFallback ? 'Respaldo' : 'Principal',
+                    code: code,
+                    error: error || (code === 200 && !valid ? 'Respuesta inválida' : '')
+                });
+                if (!valid && !isFallback) {
+                    attempt(FALLBACK_API_BASE, true);
+                    return;
+                }
+                cb({ code: code, json: json, valid: valid, attempts: attempts });
+                if (valid && !isReport) flushLoginErrors();
             }
             try {
                 var url = base + endpoint;
                 if (method === 'GET' && query) url += (url.indexOf('?') < 0 ? '?' : '&') + query;
                 var xhr = new XMLHttpRequest();
                 xhr.open(method, url, true);
-                if (method === 'POST') xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded');
-                xhr.timeout = 12000;
+                if (method === 'POST') {
+                    // log_error.php lee el JSON de php://input, incluso en un POST de texto.
+                    xhr.setRequestHeader('Content-Type', isReport ? 'text/plain;charset=UTF-8' : 'application/x-www-form-urlencoded');
+                }
+                xhr.timeout = isReport ? 10000 : 12000;
                 xhr.onload = function() {
                     var json = null;
                     try { json = JSON.parse(xhr.responseText); } catch (e) {}
-                    finish({ code: xhr.status, body: xhr.responseText || '', json: (json && typeof json === 'object') ? json : null });
+                    finish(xhr.status, json && typeof json === 'object' ? json : null,
+                        xhr.status === 0 ? 'Sin respuesta HTTP' : '');
                 };
-                xhr.onerror = xhr.ontimeout = function() {
-                    finish({ code: 0, body: '', json: null });
-                };
-                xhr.send(method === 'POST' ? query : null);
+                xhr.onerror = function() { finish(0, null, 'Sin respuesta HTTP'); };
+                xhr.ontimeout = function() { finish(0, null, 'Tiempo de espera agotado'); };
+                xhr.onabort = function() { finish(0, null, 'Solicitud cancelada'); };
+                xhr.send(method === 'POST' ? (isReport ? JSON.stringify(params) : query) : null);
             } catch (e) {
-                finish({ code: 0, body: String(e), json: null });
+                finish(0, null, 'No se pudo iniciar la solicitud');
             }
         }
         attempt(PRIMARY_API_BASE, false);
@@ -342,23 +413,49 @@
                 next(res, now);
             });
         }
-        call(0, function(res, now) {
-            var ui = res.json && res.json.user_info;
-            if (ui && String(ui.message) === SECURITY_FAILED && now > 0) {
-                call(now, function(res2) { cb(interpretLogin(res2)); });
+        var attempted = [];
+        var clockRetried = false;
+        var transportRetried = false;
+        var retryUntil = Date.now() + 5000;
+        function handle(res, now) {
+            attempted = attempted.concat(res.attempts);
+            var ui = res.valid && res.json.user_info;
+            if (ui && String(ui.message) === SECURITY_FAILED && now > 0 && !clockRetried) {
+                clockRetried = true;
+                call(now, handle);
                 return;
             }
+            if (!res.valid && !transportRetried && Date.now() < retryUntil && navigator.onLine !== false &&
+                res.attempts.some(function(attempt) {
+                    return attempt.error === 'Sin respuesta HTTP' ||
+                        attempt.code === 502 || attempt.code === 503 || attempt.code === 504;
+                })) {
+                // Una caída breve puede recuperarse. No duplicar la espera de dos timeouts.
+                transportRetried = true;
+                setTimeout(function() { call(0, handle); }, 750);
+                return;
+            }
+            res.attempts = attempted;
             cb(interpretLogin(res));
-        });
+        }
+        call(0, handle);
     }
 
     function interpretLogin(r) {
-        // Lo que respondio el panel, para el reporte de errores (primeros 1500 caracteres).
-        var detail = 'HTTP ' + r.code + '\nRespuesta: ' + String(r.body || '').slice(0, 1500);
-        if (r.code <= 0) return { status: 'error', message: 'Error de red: revisa tu conexión', detail: detail };
-        if (r.code !== 200) return { status: 'error', message: 'Error del servidor: ' + r.code, detail: detail };
-        var ui = r.json && r.json.user_info;
-        if (!ui || typeof ui !== 'object') return { status: 'error', message: 'Respuesta de servidor inválida', detail: detail };
+        if (!r.valid) {
+            // Registrar solo estados de transporte, nunca el cuerpo ni las credenciales.
+            var attempts = r.attempts.map(function(attempt) {
+                var status = attempt.code > 0 ? 'HTTP ' + attempt.code : '';
+                return attempt.server + ': ' + [status, attempt.error].filter(Boolean).join(' · ');
+            });
+            return {
+                status: 'error',
+                message: 'No se pudo validar con el panel. ' + attempts.slice(-2).join(' | '),
+                detail: attempts.join('\n'),
+                transportError: r.code === 0
+            };
+        }
+        var ui = r.json.user_info;
         var st = String(ui.status || '');
         // El panel devuelve la cuenta (usuario y contrasena); en el login por dispositivo es
         // como se sabe cual es.
@@ -1052,10 +1149,7 @@
             if (result.status === 'denied') store('ytmod_logged_in', '0');
             showStatus(result.message, false);
             // Una contrasena mala no es un error; la red o el servidor si (como LOGIN_RED en iOS).
-            if (result.status === 'error') {
-                var tipo = /^Error de red/.test(result.message) ? 'LOGIN_RED' : 'LOGIN_RESPUESTA';
-                reportError(tipo, result.message, 'Usuario escrito: ' + user + '\n' + (result.detail || ''));
-            }
+            if (result.status === 'error') reportLoginError(result);
         });
     }
 
@@ -1097,6 +1191,11 @@
                 if (list[0]) list[0].value = result.user;
                 focusIndex = 1;
                 showStatus(result.message, false);
+                return;
+            }
+            if (result.status === 'error') {
+                showStatus(result.message, false);
+                reportLoginError(result);
                 return;
             }
             showStatus('', false);
@@ -1412,6 +1511,8 @@
                 } else if (result.status === 'denied') {
                     store('ytmod_logged_in', '0');
                     lockScreen(result.message);
+                } else {
+                    reportLoginError(result);
                 }
             });
         });
@@ -1495,6 +1596,7 @@
 
     // --- INICIO ---
     function init() {
+        flushLoginErrors();
         startLogin();
     }
 
