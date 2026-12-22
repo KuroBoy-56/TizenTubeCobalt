@@ -72,6 +72,8 @@ typedef (Blob or BufferSource or FormData or URLSearchParams or USVString) XMLHt
     readonly attribute USVString responseURL;
     readonly attribute unsigned short status;
     readonly attribute ByteString statusText;
+    // Cobalt's fixed TV login endpoint exposes a sanitized failure code only.
+    [Exposed=Window, SecureContext] readonly attribute DOMString cobaltPanelNetworkError;
     ByteString? getResponseHeader(ByteString name);
     ByteString getAllResponseHeaders();
     [RaisesException] void overrideMimeType(DOMString mime);

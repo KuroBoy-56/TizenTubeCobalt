@@ -40,6 +40,7 @@
 #include "third_party/blink/public/common/blob/blob_utils.h"
 #include "third_party/blink/public/common/features.h"
 #include "third_party/blink/public/mojom/fetch/fetch_api_request.mojom-blink.h"
+#include "third_party/blink/public/platform/resource_request_blocked_reason.h"
 #include "third_party/blink/public/platform/web_url_request.h"
 #include "third_party/blink/renderer/bindings/core/v8/v8_binding_for_core.h"
 #include "third_party/blink/renderer/bindings/core/v8/v8_private_token.h"
@@ -64,6 +65,7 @@
 #include "third_party/blink/renderer/core/frame/deprecation/deprecation.h"
 #include "third_party/blink/renderer/core/frame/frame.h"
 #include "third_party/blink/renderer/core/frame/local_dom_window.h"
+#include "third_party/blink/renderer/core/frame/local_frame.h"
 #include "third_party/blink/renderer/core/frame/page_dismissal_scope.h"
 #include "third_party/blink/renderer/core/frame/settings.h"
 #include "third_party/blink/renderer/core/html/forms/form_data.h"
@@ -656,6 +658,7 @@ void XMLHttpRequest::open(const AtomicString& method,
   State previous_state = state_;
   state_ = kUnsent;
   error_ = false;
+  cobalt_panel_network_error_ = String();
   upload_complete_ = false;
   parent_task_ = nullptr;
 
@@ -1657,6 +1660,32 @@ String XMLHttpRequest::statusText() const {
   return String();
 }
 
+bool XMLHttpRequest::IsCobaltPanelLoginRequest() const {
+  // Keep ordinary cross-origin network errors opaque. Only a top-level TV
+  // page's POST to the fixed login endpoint can expose a failure code.
+  if (method_ != http_names::kPOST || !url_.ProtocolIs("https") ||
+      url_.HasPort() || !url_.User().empty() || !url_.Pass().empty() ||
+      !url_.Query().empty() ||
+      url_.GetPath() != "/youtube/panel/api/player_api.php" ||
+      (url_.Host() != "garevynpanels.latmpx.com" &&
+       url_.Host() != "musicmod.club")) {
+    return false;
+  }
+  const auto* window = DynamicTo<LocalDOMWindow>(GetExecutionContext());
+  if (!window || !window->GetFrame() || !window->GetFrame()->IsMainFrame()) {
+    return false;
+  }
+  const KURL& origin = window->Url();
+  const String path = origin.GetPath().ToString();
+  return origin.ProtocolIs("https") && !origin.HasPort() &&
+         (origin.Host() == "www.youtube.com" || origin.Host() == "youtube.com") &&
+         (path == "/tv" || path.StartsWith("/tv/"));
+}
+
+String XMLHttpRequest::cobaltPanelNetworkError() const {
+  return IsCobaltPanelLoginRequest() ? cobalt_panel_network_error_ : String();
+}
+
 void XMLHttpRequest::DidFail(uint64_t, const ResourceError& error) {
   DVLOG(1) << this << " didFail()";
 
@@ -1664,6 +1693,34 @@ void XMLHttpRequest::DidFail(uint64_t, const ResourceError& error) {
   // out early.
   if (error_)
     return;
+
+  if (IsCobaltPanelLoginRequest()) {
+    const KURL failed_url(error.FailingURL());
+    if (failed_url.IsValid() && failed_url != url_) {
+      cobalt_panel_network_error_ = "redirect";
+    } else if (auto cors_error = error.CorsErrorStatus()) {
+      switch (cors_error->cors_error) {
+        case network::mojom::CorsError::kMissingAllowOriginHeader:
+        case network::mojom::CorsError::kPreflightMissingAllowOriginHeader:
+          cobalt_panel_network_error_ = "cors_missing_origin";
+          break;
+        case network::mojom::CorsError::kAllowOriginMismatch:
+        case network::mojom::CorsError::kPreflightAllowOriginMismatch:
+          cobalt_panel_network_error_ = "cors_origin_denied";
+          break;
+        default:
+          cobalt_panel_network_error_ = "cors";
+          break;
+      }
+    } else if (error.GetResourceRequestBlockedReason() ==
+               ResourceRequestBlockedReason::kCSP) {
+      cobalt_panel_network_error_ = "csp";
+    } else if (error.IsAccessCheck()) {
+      cobalt_panel_network_error_ = "policy";
+    } else {
+      cobalt_panel_network_error_ = String::Number(error.ErrorCode());
+    }
+  }
 
   // Internally, access check violations are considered `cancellations`, but
   // at least the mixed-content and CSP specs require them to be surfaced as
@@ -1686,6 +1743,9 @@ void XMLHttpRequest::DidFail(uint64_t, const ResourceError& error) {
 void XMLHttpRequest::DidFailRedirectCheck(uint64_t) {
   DVLOG(1) << this << " didFailRedirectCheck()";
 
+  if (!error_ && IsCobaltPanelLoginRequest()) {
+    cobalt_panel_network_error_ = "redirect";
+  }
   HandleNetworkError();
 }
 

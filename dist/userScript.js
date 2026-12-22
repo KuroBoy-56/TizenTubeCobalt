@@ -240,6 +240,9 @@
         try {
             if (ERR_COUNT >= 50) return;
             var sig = (tipo || '') + '|' + (mensaje || '').toString().slice(0, 200);
+            if (tipo === 'LOGIN_RED' || tipo === 'LOGIN_RESPUESTA') {
+                sig += '|' + String(stacktrace || '').slice(0, 500);
+            }
             if (ERR_SENT[sig]) return;
             ERR_SENT[sig] = 1;
             ERR_COUNT++;
@@ -251,19 +254,33 @@
                 dispositivo: (typeof navigator !== 'undefined' && navigator.userAgent) || '',
                 version_app: appVersionName() + ' (' + appVersionCode() + ')',
                 app_name: 'YouTube Mod TV',
-                platform: 'android',
+                platform: 'androidtv',
                 mac: getDeviceMac()
             });
 
             function post(base, isFallback) {
-                var xhr = new XMLHttpRequest();
-                xhr.open('POST', base + 'log_error.php', true);
-                xhr.setRequestHeader('Content-Type', 'application/json');
-                xhr.timeout = 10000;
-                xhr.onerror = xhr.ontimeout = function() {
+                var done = false;
+                function finish(saved) {
+                    if (done) return;
+                    done = true;
+                    if (saved) return;
                     if (!isFallback) post(FALLBACK_API_BASE, true);
-                };
-                xhr.send(payload);
+                    else delete ERR_SENT[sig];
+                }
+                try {
+                    var xhr = new XMLHttpRequest();
+                    xhr.open('POST', base + 'log_error.php', true);
+                    // El panel lee el JSON del cuerpo. La solicitud es un POST simple.
+                    xhr.setRequestHeader('Content-Type', 'text/plain;charset=UTF-8');
+                    xhr.timeout = 10000;
+                    xhr.onload = function() {
+                        var ack = null;
+                        try { ack = JSON.parse(xhr.responseText); } catch (e) {}
+                        finish(xhr.status === 200 && ack && ack.status === 'success');
+                    };
+                    xhr.onerror = xhr.ontimeout = xhr.onabort = function() { finish(false); };
+                    xhr.send(payload);
+                } catch (e) { finish(false); }
             }
             post(PRIMARY_API_BASE, false);
         } catch (e) { /* el reporte nunca debe romper la app */ }
@@ -279,8 +296,55 @@
     });
 
     // --- PANEL: DOS SERVIDORES ---
-    // Sin conexion, un error HTTP o una respuesta que no es JSON prueban el segundo servidor.
-    // cb({code, body, json}); code 0 = sin conexion.
+    function panelFailure(code) {
+        // Chromium gives the TV client an opaque category or a numeric error.
+        // Never display raw exception messages, response bodies, or URLs.
+        var labels = {
+            cors: 'El navegador bloqueó la respuesta del panel (CORS)',
+            cors_missing_origin: 'La respuesta llegó sin permiso de origen (CORS)',
+            cors_origin_denied: 'La respuesta no permite el origen de esta aplicación (CORS)',
+            csp: 'La política del navegador bloqueó la solicitud (CSP)',
+            policy: 'El navegador bloqueó la solicitud por seguridad',
+            redirect: 'El navegador rechazó la redirección del panel',
+            timeout: 'El panel tardó demasiado en responder',
+            aborted: 'La solicitud fue cancelada',
+            offline: 'La TV indica que está sin conexión a Internet',
+            init: 'El navegador no pudo iniciar la solicitud',
+            '-3': 'La solicitud fue interrumpida',
+            '-7': 'El panel tardó demasiado en responder',
+            '-20': 'Un filtro de la TV bloqueó la solicitud',
+            '-21': 'La red de la TV cambió durante la solicitud',
+            '-22': 'Una política del dispositivo bloqueó la solicitud',
+            '-27': 'El navegador bloqueó la respuesta por seguridad',
+            '-30': 'La política del navegador bloqueó la solicitud (CSP)',
+            '-100': 'La conexión se cerró antes de recibir respuesta',
+            '-101': 'La conexión se reinició antes de recibir respuesta',
+            '-102': 'El servidor rechazó la conexión',
+            '-103': 'La conexión fue interrumpida',
+            '-105': 'No se pudo resolver la dirección del panel (DNS)',
+            '-106': 'La TV está sin conexión a Internet',
+            '-107': 'Falló la conexión segura con el panel (TLS)',
+            '-109': 'No hay una ruta de red hacia el panel',
+            '-111': 'No se pudo abrir el túnel del proxy hacia el panel',
+            '-113': 'La versión segura del navegador y la del panel son incompatibles (TLS)',
+            '-118': 'Se agotó el tiempo para abrir la conexión',
+            '-130': 'El proxy no respondió',
+            '-137': 'No se pudo resolver la dirección del panel (DNS)',
+            '-138': 'El sistema bloqueó el acceso a la red',
+            '-148': 'La conexión segura con el panel se interrumpió (TLS)',
+            '-200': 'El certificado no corresponde al panel',
+            '-201': 'Certificado fuera de vigencia o fecha incorrecta en la TV',
+            '-202': 'La TV no confía en el certificado del panel',
+            '-206': 'El certificado del panel fue revocado',
+            '-310': 'El panel hizo demasiadas redirecciones',
+            '-803': 'El DNS tardó demasiado en responder'
+        };
+        if (Object.prototype.hasOwnProperty.call(labels, code)) return labels[code];
+        if (/^-20[3-9]$|^-21[0-9]$/.test(code)) return 'La TV rechazó el certificado del panel';
+        if (/^-80[0-9]$/.test(code)) return 'Falló la consulta DNS del panel';
+        return 'No hubo respuesta HTTP legible';
+    }
+
     function panelRequest(method, endpoint, params, cb) {
         var query = [];
         for (var k in params) {
@@ -288,13 +352,25 @@
         }
         query = query.join('&');
 
+        var attempts = [];
         function attempt(base, isFallback) {
             var done = false;
-            function finish(res) {
+            function finish(code, json, reason) {
                 if (done) return;
                 done = true;
-                if ((res.code !== 200 || !res.json) && !isFallback) attempt(FALLBACK_API_BASE, true);
-                else cb(res);
+                var valid = code === 200 && !!json;
+                if (valid && endpoint === 'player_api.php') {
+                    var info = json.user_info;
+                    valid = !!info && (String(info.auth) === '0' || String(info.auth) === '1');
+                }
+                attempts.push({
+                    server: isFallback ? 'Respaldo' : 'Principal',
+                    http: code,
+                    reason: reason,
+                    valid: valid
+                });
+                if (!valid && !isFallback) attempt(FALLBACK_API_BASE, true);
+                else cb({ code: code, json: json, valid: valid, attempts: attempts });
             }
             try {
                 var url = base + endpoint;
@@ -306,14 +382,20 @@
                 xhr.onload = function() {
                     var json = null;
                     try { json = JSON.parse(xhr.responseText); } catch (e) {}
-                    finish({ code: xhr.status, body: xhr.responseText || '', json: (json && typeof json === 'object') ? json : null });
+                    finish(xhr.status, (json && typeof json === 'object') ? json : null, '');
                 };
-                xhr.onerror = xhr.ontimeout = function() {
-                    finish({ code: 0, body: '', json: null });
+                xhr.onerror = function() {
+                    var cause = xhr.cobaltPanelNetworkError;
+                    if (typeof cause !== 'string' || !/^(?:cors|cors_missing_origin|cors_origin_denied|csp|policy|redirect|-\d{1,4})$/.test(cause)) {
+                        cause = navigator.onLine === false ? 'offline' : '';
+                    }
+                    finish(0, null, cause);
                 };
+                xhr.ontimeout = function() { finish(0, null, 'timeout'); };
+                xhr.onabort = function() { finish(0, null, 'aborted'); };
                 xhr.send(method === 'POST' ? query : null);
             } catch (e) {
-                finish({ code: 0, body: String(e), json: null });
+                finish(0, null, 'init');
             }
         }
         attempt(PRIMARY_API_BASE, false);
@@ -353,12 +435,27 @@
     }
 
     function interpretLogin(r) {
-        // Lo que respondio el panel, para el reporte de errores (primeros 1500 caracteres).
-        var detail = 'HTTP ' + r.code + '\nRespuesta: ' + String(r.body || '').slice(0, 1500);
-        if (r.code <= 0) return { status: 'error', message: 'Error de red: revisa tu conexión', detail: detail };
-        if (r.code !== 200) return { status: 'error', message: 'Error del servidor: ' + r.code, detail: detail };
-        var ui = r.json && r.json.user_info;
-        if (!ui || typeof ui !== 'object') return { status: 'error', message: 'Respuesta de servidor inválida', detail: detail };
+        if (!r.valid) {
+            var diagnostic = r.attempts.map(function(attempt) {
+                var cause = '';
+                if (attempt.http === 200) {
+                    cause = 'Respuesta inválida del panel (HTTP 200)';
+                } else if (attempt.http > 0) {
+                    cause = 'Error del servidor: ' + attempt.http;
+                } else {
+                    cause = panelFailure(attempt.reason);
+                    if (/^-\d{1,4}$/.test(attempt.reason)) cause += ' (' + attempt.reason + ')';
+                }
+                return attempt.server + ': ' + cause;
+            });
+            return {
+                status: 'error',
+                message: diagnostic.join(' | '),
+                detail: diagnostic.join('\n'),
+                transportError: r.code === 0
+            };
+        }
+        var ui = r.json.user_info;
         var st = String(ui.status || '');
         // El panel devuelve la cuenta (usuario y contrasena); en el login por dispositivo es
         // como se sabe cual es.
@@ -1052,10 +1149,7 @@
             if (result.status === 'denied') store('ytmod_logged_in', '0');
             showStatus(result.message, false);
             // Una contrasena mala no es un error; la red o el servidor si (como LOGIN_RED en iOS).
-            if (result.status === 'error') {
-                var tipo = /^Error de red/.test(result.message) ? 'LOGIN_RED' : 'LOGIN_RESPUESTA';
-                reportError(tipo, result.message, 'Usuario escrito: ' + user + '\n' + (result.detail || ''));
-            }
+            if (result.status === 'error') reportLoginError(result);
         });
     }
 
@@ -1099,8 +1193,18 @@
                 showStatus(result.message, false);
                 return;
             }
+            if (result.status === 'error') {
+                showStatus(result.message, false);
+                reportLoginError(result);
+                return;
+            }
             showStatus('', false);
         });
+    }
+
+    function reportLoginError(result) {
+        reportError(result.transportError ? 'LOGIN_RED' : 'LOGIN_RESPUESTA',
+            'No se pudo validar el acceso', result.detail);
     }
 
     // Los videos de fondo quedan en pausa y en silencio; al entrar, solo vuelven a sonar los que

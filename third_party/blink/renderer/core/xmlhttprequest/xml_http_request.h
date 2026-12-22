@@ -118,6 +118,7 @@ class CORE_EXPORT XMLHttpRequest final
   // JavaScript attributes and methods
   const KURL& Url() const { return url_; }
   String statusText() const;
+  String cobaltPanelNetworkError() const;
   int status() const;
   State readyState() const;
   bool withCredentials() const { return with_credentials_; }
@@ -270,6 +271,8 @@ class CORE_EXPORT XMLHttpRequest final
   // m_receivedLength and m_response.
   void DispatchProgressEventFromSnapshot(const AtomicString&);
 
+  bool IsCobaltPanelLoginRequest() const;
+
   // Handles didFail() call not caused by cancellation or timeout.
   void HandleNetworkError();
   // Handles didFail() call for cancellations. For example, the
@@ -305,6 +308,7 @@ class CORE_EXPORT XMLHttpRequest final
   mojo::PendingRemote<network::mojom::blink::URLLoaderFactory>
       blob_url_loader_factory_;
   AtomicString method_;
+  String cobalt_panel_network_error_;
   HTTPHeaderMap request_headers_;
   network::mojom::blink::TrustTokenParamsPtr trust_token_params_;
   // Not converted to ASCII lowercase. Must be lowered later or compared
