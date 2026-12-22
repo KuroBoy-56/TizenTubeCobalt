@@ -35,7 +35,7 @@ function client(responses, onLine = true) {
     const window = { addEventListener() {} };
     window.top = window;
     vm.runInNewContext(setup + '\nwindow.probe = { panelLogin, reportError };\n})();', {
-        window, XMLHttpRequest, location: { protocol: 'https:' },
+        window, XMLHttpRequest, location: new URL('https://www.youtube.com/tv'),
         navigator: { onLine, userAgent: 'Cobalt test' },
         localStorage: {
             getItem: key => storage.get(key),
@@ -53,6 +53,33 @@ function client(responses, onLine = true) {
         },
     };
 }
+
+test('loads the panel only in the top-level YouTube TV page', () => {
+    const locations = [
+        ['https://www.youtube.com/tv', false, true],
+        ['https://www.youtube.com/tv/#/home', false, true],
+        ['https://accounts.google.com/ServiceLogin', false, false],
+        ['https://www.youtube.com/account', false, false],
+        ['https://www.youtube.com/tv-other', false, false],
+        ['http://www.youtube.com/tv', false, false],
+        ['https://www.youtube.com:8443/tv', false, false],
+        ['https://www.youtube.com/tv', true, false],
+    ];
+    for (const [url, inFrame, expected] of locations) {
+        const window = { addEventListener() {} };
+        window.top = inFrame ? {} : window;
+        const storage = new Map();
+        vm.runInNewContext(setup + '\nwindow.panelEnabled = true;\n})();', {
+            window, location: new URL(url),
+            localStorage: {
+                getItem: key => storage.get(key),
+                setItem: (key, value) => storage.set(key, value),
+            },
+        });
+        assert.equal(Boolean(window.panelEnabled), expected, url);
+        assert.equal(storage.has('ytmod_sb_default_off'), expected, url);
+    }
+});
 
 test('shows native DNS and certificate failures for the two servers without hostnames', () => {
     const c = client([{ event: 'onerror', cause: '-105' }, { event: 'onerror', cause: '-201' }]);

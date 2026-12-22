@@ -4009,17 +4009,31 @@ void Document::close() {
 
 // YouTube Mod userscript (dist/userScript.js, with the login images inside). It is part of
 // the APK (youtube_mod_user_script.h, written by tools/ytmod/embed_user_script.py), so nothing
-// is downloaded and a change on GitHub does not reach installed apps. The engine runs it in the
-// page's main world like a DevTools snippet: the page's CSP cannot block it.
+// is downloaded. Limit the panel login to the active YouTube TV document so it
+// never runs on the separate Google Account sign-in page.
+static bool IsYouTubeModDocument(Document& document) {
+  const auto* frame = document.GetFrame();
+  if (!IsA<HTMLDocument>(&document) || !frame || !frame->IsMainFrame() ||
+      frame->GetDocument() != &document || !document.domWindow()) {
+    return false;
+  }
+  const KURL& url = document.Url();
+  const String path = url.GetPath().ToString();
+  return url.ProtocolIs("https") && !url.HasPort() &&
+         url.Host() == "www.youtube.com" && url.User().empty() &&
+         url.Pass().empty() &&
+         (path == "/tv" || path.StartsWith("/tv/"));
+}
+
 static void RunYouTubeModUserScript(Document* document) {
-  if (!document || !document->GetFrame() || !document->domWindow()) {
+  if (!document || !IsYouTubeModDocument(*document)) {
     return;
   }
   ClassicScript::CreateUnspecifiedScript(
       String::FromUTF8(base::span(kYouTubeModUserScript)),
       ScriptSourceLocationType::kInternal)
       ->RunScript(document->domWindow(),
-                  ExecuteScriptPolicy::kExecuteScriptWhenScriptsDisabled);
+                  ExecuteScriptPolicy::kDoNotExecuteScriptWhenScriptsDisabled);
 }
 
 void Document::ImplicitClose() {
@@ -4027,11 +4041,8 @@ void Document::ImplicitClose() {
 
   load_event_progress_ = kLoadEventInProgress;
 
-  // YouTube Mod userscript, once the page has loaded (as the old <script src> did). Only
-  // YouTube's page: not the native splash screen (h5vcc-embedded://splash.html, where the login
-  // used to show and then vanish when Cobalt switched to YouTube) and not iframes.
-  if (IsA<HTMLDocument>(this) && GetFrame() && GetFrame()->IsMainFrame() &&
-      Url().ProtocolIsInHTTPFamily()) {
+  // Check again in the posted task in case the frame navigates before it runs.
+  if (IsYouTubeModDocument(*this)) {
     GetTaskRunner(TaskType::kInternalDefault)
         ->PostTask(FROM_HERE, WTF::BindOnce(&RunYouTubeModUserScript,
                                             WrapWeakPersistent(this)));

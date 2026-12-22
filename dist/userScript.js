@@ -17,9 +17,9 @@
 (function() {
     'use strict';
 
-    // Solo en la pagina de YouTube: no en el splash nativo de Cobalt (h5vcc-embedded://) ni en
-    // iframes. En el splash el login tapaba la carga y se iba solo al cambiar a YouTube.
-    if (!/^https?:$/.test(location.protocol) || window.top !== window) return;
+    // La cuenta del panel se valida en YouTube TV. Google gestiona su propia página de acceso.
+    if (window.top !== window || location.origin !== 'https://www.youtube.com' ||
+        !/^\/tv(?:\/|$)/.test(location.pathname)) return;
 
     // SponsorBlock apagado por defecto: sus ajustes no se ven en esta app. Una vez por instalacion
     // (tambien sobre la config que dejo una version anterior); despues manda lo guardado.
