@@ -7,7 +7,7 @@
 //   fondo y logo de dist/login/, caja con Usuario, Contrasena y ENTRAR, teclado en pantalla e ID
 //   del dispositivo. Es lo primero que se ve; YouTube queda oculto, en pausa y sin teclas hasta
 //   que el panel (player_api.php) acepta el usuario. Una sesion guardada se valida otra vez.
-// - Verificacion cada 30 minutos (check_api.php): solo una negativa del panel cierra la sesion.
+// - Verificacion cada 30 minutos (check_api.php), con 7 dias de tolerancia sin respuesta.
 // - Aviso de vencimiento (check_days.php) y actualizador (updateTV.php + instalador nativo).
 // - Al final del archivo: sin "Obtener YouTube Premium" ni la entrada de los ajustes de TizenTube
 //   (ajustes y menu) y Shorts debajo de Principal.
@@ -47,6 +47,8 @@
     var BRAND_NAME = "Premium";
     var SECURITY_FAILED = "Conexión rechazada: Protocolo de seguridad fallido.";
     var FALLBACK_VERSION_NAME = "1.0.0";
+    var PANEL_OFFLINE_LIMIT_MS = 7 * 24 * 60 * 60 * 1000;
+    var PANEL_OFFLINE_MESSAGE = 'Pasaron 7 días sin verificar tu cuenta. Inicia sesión para continuar.';
 
     var isAuthGranted = false;
     var busy = false;
@@ -56,6 +58,8 @@
     var statusText = '';
     var statusOk = false;
     var clockOffset = 0;         // segundos: hora del panel - hora del dispositivo
+    var offlineTimer = null;
+    var pendingPanelCheck = null;
 
     function store(key, value) {
         try {
@@ -63,6 +67,61 @@
             if (value === null) localStorage.removeItem(key); else localStorage.setItem(key, String(value));
         } catch (e) {}
         return '';
+    }
+
+    function clearOfflineTimer() {
+        if (offlineTimer !== null) {
+            clearTimeout(offlineTimer);
+            offlineTimer = null;
+        }
+    }
+
+    function markPanelVerified() {
+        clearOfflineTimer();
+        store('ytmod_offline_since', null);
+        store('ytmod_sync_ts', Math.floor(Date.now() / 1000));
+    }
+
+    function offlineTimeRemaining() {
+        var saved = store('ytmod_offline_since');
+        if (!saved) return PANEL_OFFLINE_LIMIT_MS;
+        var elapsed = Date.now() - Number(saved);
+        if (!Number.isFinite(elapsed) || elapsed < 0) return 0;
+        return Math.max(0, PANEL_OFFLINE_LIMIT_MS - elapsed);
+    }
+
+    function canUseSavedAccount(user, pass) {
+        return store('ytmod_logged_in') === '1' && Number(store('ytmod_sync_ts')) > 0 &&
+            user === store('ytmod_user') && pass === store('ytmod_pass');
+    }
+
+    function startOfflineCountdown() {
+        if (!store('ytmod_offline_since')) {
+            var started = String(Date.now());
+            store('ytmod_offline_since', started);
+            // Sin una fecha persistente no podemos conservar el limite al reiniciar.
+            if (store('ytmod_offline_since') !== started) return false;
+        }
+        var remaining = offlineTimeRemaining();
+        if (remaining <= 0) return false;
+        if (offlineTimer === null) {
+            offlineTimer = setTimeout(function() {
+                lockScreen(PANEL_OFFLINE_MESSAGE);
+            }, remaining);
+        }
+        return true;
+    }
+
+    function lockForOfflineCheck() {
+        var since = Number(store('ytmod_offline_since'));
+        var expired = since > 0 && Date.now() - since >= PANEL_OFFLINE_LIMIT_MS;
+        lockScreen(expired ? PANEL_OFFLINE_MESSAGE : 'Inicia sesión para verificar tu cuenta con el panel.');
+    }
+
+    function enforceOfflineDeadline() {
+        if (!isAuthGranted || offlineTimeRemaining() > 0) return false;
+        lockForOfflineCheck();
+        return true;
     }
 
     // --- VERSION DE LA APK ---
@@ -359,8 +418,8 @@
                 if (done) return;
                 done = true;
                 var valid = code === 200 && !!json;
-                if (valid && endpoint === 'player_api.php') {
-                    var info = json.user_info;
+                if (valid && (endpoint === 'player_api.php' || endpoint === 'check_api.php')) {
+                    var info = endpoint === 'player_api.php' ? json.user_info : json;
                     valid = !!info && (String(info.auth) === '0' || String(info.auth) === '1');
                 }
                 attempts.push({
@@ -1145,11 +1204,21 @@
                 grantAccess(user, pass, result.expDate);
                 return;
             }
+            if (result.status === 'error') {
+                reportLoginError(result);
+                if (canUseSavedAccount(user, pass)) {
+                    if (startOfflineCountdown()) {
+                        busy = false;
+                        unlockScreen();
+                    } else {
+                        lockForOfflineCheck();
+                    }
+                    return;
+                }
+            }
             busy = false;
             if (result.status === 'denied') store('ytmod_logged_in', '0');
             showStatus(result.message, false);
-            // Una contrasena mala no es un error; la red o el servidor si (como LOGIN_RED en iOS).
-            if (result.status === 'error') reportLoginError(result);
         });
     }
 
@@ -1160,7 +1229,7 @@
         store('ytmod_pass', pass);
         store('ytmod_logged_in', '1');
         store('ytmod_exp_date', expDate);
-        store('ytmod_sync_ts', Math.floor(Date.now() / 1000));
+        markPanelVerified();
         showStatus('Acceso concedido', true);
         setTimeout(function() {
             busy = false;
@@ -1244,9 +1313,12 @@
         }
     }
 
-    // Vuelve al login (sesion rechazada por el panel): el usuario queda escrito, la contrasena no.
+    // Vuelve al login: el usuario queda escrito y se solicita la contraseña.
     function lockScreen(message) {
         isAuthGranted = false;
+        pendingPanelCheck = null;
+        clearOfflineTimer();
+        store('ytmod_logged_in', '0');
         busy = false;
         kbOpen = false;
         closeDialogs();
@@ -1263,14 +1335,17 @@
         pauseVideos();
     }
 
-    // Al abrir la app: la caja de login siempre se ve primero. Con una sesion guardada el panel
-    // tiene que aceptarla otra vez (se valida sola, con el foco en ENTRAR).
+    // Al abrir la app se verifica la sesión guardada antes de usar la tolerancia sin conexión.
     function startLogin() {
         createAuthScreen();
         var user = store('ytmod_user');
         var pass = store('ytmod_pass');
         var list = inputs();
         list[0].value = user;
+        if (user && pass && offlineTimeRemaining() === 0) {
+            lockForOfflineCheck();
+            return;
+        }
         if (user && pass && store('ytmod_logged_in') !== '0') {
             list[1].value = pass;
             focusIndex = 2;
@@ -1494,32 +1569,60 @@
     }
 
     // --- VERIFICACION CADA 30 MINUTOS ---
-    // check_api.php es la verificacion ligera. Si dice que no, player_api.php dice por que (y
-    // corrige un reloj distinto); solo una negativa real vuelve al login. Sin red, sigue la sesion.
-    setInterval(function() {
-        if (!isAuthGranted) return;
+    // Si falla la verificacion ligera, player_api.php confirma el estado de la cuenta.
+    function checkPanelSession() {
+        if (!isAuthGranted || enforceOfflineDeadline() || pendingPanelCheck) return;
         var user = store('ytmod_user');
         var pass = store('ytmod_pass');
-        if (!user || !pass) {
+        if (!user || !pass || !canUseSavedAccount(user, pass)) {
             lockScreen('Sesión cerrada');
             return;
         }
+
+        var check = {};
+        pendingPanelCheck = check;
+        function finish(result) {
+            if (pendingPanelCheck !== check) return;
+            pendingPanelCheck = null;
+            if (enforceOfflineDeadline()) return;
+            if (result.status === 'ok') {
+                if (result.expDate !== undefined) store('ytmod_exp_date', result.expDate);
+                markPanelVerified();
+            } else if (result.status === 'denied') {
+                lockScreen(result.message);
+            } else if (!startOfflineCountdown()) {
+                lockForOfflineCheck();
+            }
+        }
+
         var mac = getDeviceMac();
         panelRequest('POST', 'check_api.php', {
             username: user, password: pass, mac: mac, token: panelToken(user, mac)
         }, function(res) {
-            if (!res.json || Number(res.json.auth) === 1) return;
+            if (pendingPanelCheck !== check) return;
+            var status = res.valid ? String(res.json.status || '').toLowerCase() : '';
+            var denied = status === 'expired' || status === 'banned' || status === 'disabled';
+            if (res.valid && String(res.json.auth) === '1' && !denied) {
+                finish({ status: 'ok' });
+                return;
+            }
             panelLogin(user, pass, function(result) {
-                if (result.status === 'ok') {
-                    store('ytmod_exp_date', result.expDate);
-                    store('ytmod_sync_ts', Math.floor(Date.now() / 1000));
-                } else if (result.status === 'denied') {
-                    store('ytmod_logged_in', '0');
-                    lockScreen(result.message);
+                if (denied && result.status === 'error') {
+                    finish({
+                        status: 'denied',
+                        message: status === 'expired' ? 'Cuenta vencida: contacta a tu proveedor para renovar' :
+                            'Cuenta deshabilitada: contacta a tu proveedor'
+                    });
+                    return;
                 }
+                finish(result);
             });
         });
-    }, 30 * 60 * 1000);
+    }
+    setInterval(checkPanelSession, 30 * 60 * 1000);
+    document.addEventListener('visibilitychange', function() {
+        if (document.visibilityState === 'visible') enforceOfflineDeadline();
+    });
 
     // --- BLOQUEO CONTINUO ---
     // Si YouTube borra la pantalla de login, vuelve; los videos de fondo siguen en pausa.
