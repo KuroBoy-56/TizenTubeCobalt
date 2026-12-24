@@ -7,7 +7,7 @@
 //   fondo y logo de dist/login/, caja con Usuario, Contrasena y ENTRAR, teclado en pantalla e ID
 //   del dispositivo. Es lo primero que se ve; YouTube queda oculto, en pausa y sin teclas hasta
 //   que el panel (player_api.php) acepta el usuario. Una sesion guardada se valida otra vez.
-// - Verificacion cada 30 minutos (check_api.php), con 7 dias de tolerancia sin respuesta.
+// - Verificacion de sesiones guardadas al entrar, con 7 dias de tolerancia sin respuesta.
 // - Aviso de vencimiento (check_days.php) y actualizador (updateTV.php + instalador nativo).
 // - Al final del archivo: sin "Obtener YouTube Premium" ni la entrada de los ajustes de TizenTube
 //   (ajustes y menu) y Shorts debajo de Principal.
@@ -35,6 +35,19 @@
 
     var PRIMARY_API_BASE = "https://garevynpanels.latmpx.com/youtube/panel/api/";
     var FALLBACK_API_BASE = "https://musicmod.club/youtube/panel/api/";
+    // Mismo formato de ofuscación de rutas que Kuro: hexadecimal, Base64 y XOR.
+    var PANEL_CHECK_ENDPOINT = (function() {
+        var hex = '4b4230584443417145783869577749484f773d3d';
+        var bytes = atob(hex.replace(/../g, function(pair) {
+            return String.fromCharCode(parseInt(pair, 16));
+        }));
+        var key = 'Kuro';
+        var endpoint = '';
+        for (var i = 0; i < bytes.length; i++) {
+            endpoint += String.fromCharCode(bytes.charCodeAt(i) ^ key.charCodeAt(i % key.length));
+        }
+        return endpoint;
+    })();
     var APP_SECRET = "kuropanchi950125";
     // Imagenes del login: en la APK van aqui como data: (embed_user_script.py); las APK viejas
     // las bajan de jsDelivr.
@@ -59,7 +72,6 @@
     var statusOk = false;
     var clockOffset = 0;         // segundos: hora del panel - hora del dispositivo
     var offlineTimer = null;
-    var pendingPanelCheck = null;
 
     function store(key, value) {
         try {
@@ -233,7 +245,7 @@
         return d.getUTCFullYear() + '-' + pad2(d.getUTCMonth() + 1) + '-' + pad2(d.getUTCDate()) + '-' + pad2(d.getUTCHours());
     }
 
-    // sha256(username . mac . date("Y-m-d-H") . secreto), como player_api.php y check_api.php.
+    // sha256(username . mac . date("Y-m-d-H") . secreto), como en la API del panel.
     // PHP hashea bytes UTF-8, por eso se convierte a UTF-8 antes.
     function panelToken(user, mac, epoch) {
         var raw = (user || '') + (mac || '') + panamaHour(epoch) + APP_SECRET;
@@ -418,7 +430,7 @@
                 if (done) return;
                 done = true;
                 var valid = code === 200 && !!json;
-                if (valid && (endpoint === 'player_api.php' || endpoint === 'check_api.php')) {
+                if (valid && (endpoint === 'player_api.php' || endpoint === PANEL_CHECK_ENDPOINT)) {
                     var info = endpoint === 'player_api.php' ? json.user_info : json;
                     valid = !!info && (String(info.auth) === '0' || String(info.auth) === '1');
                 }
@@ -1199,7 +1211,8 @@
         closeKeyboard();
         busy = true;
         showStatus('Verificando con el panel…', true);
-        panelLogin(user, pass, function(result) {
+        var verify = canUseSavedAccount(user, pass) ? verifySavedLogin : panelLogin;
+        verify(user, pass, function(result) {
             if (result.status === 'ok') {
                 grantAccess(user, pass, result.expDate);
                 return;
@@ -1316,7 +1329,6 @@
     // Vuelve al login: el usuario queda escrito y se solicita la contraseña.
     function lockScreen(message) {
         isAuthGranted = false;
-        pendingPanelCheck = null;
         clearOfflineTimer();
         store('ytmod_logged_in', '0');
         busy = false;
@@ -1568,58 +1580,30 @@
         });
     }
 
-    // --- VERIFICACION CADA 30 MINUTOS ---
-    // Si falla la verificacion ligera, player_api.php confirma el estado de la cuenta.
-    function checkPanelSession() {
-        if (!isAuthGranted || enforceOfflineDeadline() || pendingPanelCheck) return;
-        var user = store('ytmod_user');
-        var pass = store('ytmod_pass');
-        if (!user || !pass || !canUseSavedAccount(user, pass)) {
-            lockScreen('Sesión cerrada');
-            return;
-        }
-
-        var check = {};
-        pendingPanelCheck = check;
-        function finish(result) {
-            if (pendingPanelCheck !== check) return;
-            pendingPanelCheck = null;
-            if (enforceOfflineDeadline()) return;
-            if (result.status === 'ok') {
-                if (result.expDate !== undefined) store('ytmod_exp_date', result.expDate);
-                markPanelVerified();
-            } else if (result.status === 'denied') {
-                lockScreen(result.message);
-            } else if (!startOfflineCountdown()) {
-                lockForOfflineCheck();
-            }
-        }
-
+    // --- VERIFICACION AL ENTRAR ---
+    function verifySavedLogin(user, pass, cb) {
         var mac = getDeviceMac();
-        panelRequest('POST', 'check_api.php', {
+        panelRequest('POST', PANEL_CHECK_ENDPOINT, {
             username: user, password: pass, mac: mac, token: panelToken(user, mac)
         }, function(res) {
-            if (pendingPanelCheck !== check) return;
-            var status = res.valid ? String(res.json.status || '').toLowerCase() : '';
-            var denied = status === 'expired' || status === 'banned' || status === 'disabled';
-            if (res.valid && String(res.json.auth) === '1' && !denied) {
-                finish({ status: 'ok' });
+            if (!res.valid) {
+                cb(interpretLogin(res));
                 return;
             }
-            panelLogin(user, pass, function(result) {
-                if (denied && result.status === 'error') {
-                    finish({
-                        status: 'denied',
-                        message: status === 'expired' ? 'Cuenta vencida: contacta a tu proveedor para renovar' :
-                            'Cuenta deshabilitada: contacta a tu proveedor'
-                    });
-                    return;
-                }
-                finish(result);
-            });
+            var status = String(res.json.status || '').toLowerCase();
+            if (String(res.json.auth) === '0' &&
+                (status === 'expired' || status === 'banned' || status === 'disabled')) {
+                cb({
+                    status: 'denied',
+                    message: status === 'expired' ? 'Cuenta vencida: contacta a tu proveedor para renovar' :
+                        'Cuenta deshabilitada: contacta a tu proveedor'
+                });
+                return;
+            }
+            // La verificación ligera no comprueba los permisos del dispositivo.
+            panelLogin(user, pass, cb);
         });
     }
-    setInterval(checkPanelSession, 30 * 60 * 1000);
     document.addEventListener('visibilitychange', function() {
         if (document.visibilityState === 'visible') enforceOfflineDeadline();
     });

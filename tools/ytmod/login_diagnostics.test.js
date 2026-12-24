@@ -35,7 +35,7 @@ function client(responses, onLine = true) {
     const window = { addEventListener() {} };
     window.top = window;
     vm.runInNewContext(setup + '\nwindow.probe = { panelLogin, reportError };\n})();', {
-        window, XMLHttpRequest, location: new URL('https://www.youtube.com/tv'),
+        window, XMLHttpRequest, atob, location: new URL('https://www.youtube.com/tv'),
         navigator: { onLine, userAgent: 'Cobalt test' },
         localStorage: {
             getItem: key => storage.get(key),
@@ -70,7 +70,7 @@ test('loads the panel only in the top-level YouTube TV page', () => {
         window.top = inFrame ? {} : window;
         const storage = new Map();
         vm.runInNewContext(setup + '\nwindow.panelEnabled = true;\n})();', {
-            window, location: new URL(url),
+            window, atob, location: new URL(url),
             localStorage: {
                 getItem: key => storage.get(key),
                 setItem: (key, value) => storage.set(key, value),

@@ -17,8 +17,8 @@ const sessionScript = [
         .replace(/^\s*var APP_SECRET\s*=.*?;/m, "    var APP_SECRET = 'local-fixture-only';"),
     section('    function submit()', '    // Instalacion nueva o reinstalada'),
     section('    function unlockScreen()', '    // --- MANDO DE LA TV'),
-    section('    // --- VERIFICACION CADA 30 MINUTOS ---', '    // --- BLOQUEO CONTINUO ---'),
-    'window.session = { startLogin, submit, checkPanelSession, authorized: () => isAuthGranted };',
+    section('    // --- VERIFICACION AL ENTRAR ---', '    // --- BLOQUEO CONTINUO ---'),
+    'window.session = { startLogin, submit, authorized: () => isAuthGranted };',
     '})();',
 ].join('\n');
 
@@ -40,6 +40,7 @@ function storedAccount() {
 
 function client(storage = new Map(), time = start) {
     const timers = new Map();
+    const intervals = [];
     let nextTimer = 0;
     let status = '';
     let respond = () => null;
@@ -67,7 +68,7 @@ function client(storage = new Map(), time = start) {
         static now() { return time; }
     }
     vm.runInNewContext(sessionScript, {
-        window, Date: SessionDate, XMLHttpRequest,
+        window, Date: SessionDate, XMLHttpRequest, atob,
         location: new URL('https://www.youtube.com/tv'),
         navigator: { onLine: true, userAgent: 'Cobalt test' },
         localStorage: {
@@ -91,7 +92,7 @@ function client(storage = new Map(), time = start) {
         restoreVideos() {},
         afterLogin() {},
         reportLoginError() {},
-        setInterval() {},
+        setInterval(callback) { intervals.push(callback); },
         setTimeout(callback, delay) {
             const id = ++nextTimer;
             timers.set(id, { callback, deadline: time + delay });
@@ -105,6 +106,7 @@ function client(storage = new Map(), time = start) {
         replies: handler => { respond = handler; },
         advance(duration) {
             time += duration;
+            for (const tick of intervals) tick();
             for (const [id, timer] of timers) {
                 if (timer.deadline <= time) {
                     timers.delete(id);
@@ -130,10 +132,11 @@ test('keeps an approved account offline across restarts and locks it at seven da
     const resumed = client(first.storage, start + 6 * day);
     resumed.startLogin();
     assert.equal(resumed.authorized(), true);
-    resumed.checkPanelSession();
+    const requestCount = resumed.calls.length;
     assert.equal(resumed.storage.get('ytmod_offline_since'), String(start));
     resumed.advance(day - 1);
     assert.equal(resumed.authorized(), true);
+    assert.equal(resumed.calls.length, requestCount);
     resumed.advance(1);
     assert.equal(resumed.authorized(), false);
     assert.equal(resumed.storage.get('ytmod_logged_in'), '0');
@@ -156,19 +159,26 @@ test('keeps an approved account offline across restarts and locks it at seven da
     assert.equal(expired.storage.has('ytmod_offline_since'), false);
 });
 
-test('renewing through check_api.php cancels the timer and allows a new outage period', () => {
-    const app = client(storedAccount());
-    app.startLogin();
-    app.advance(5 * day);
-    app.replies(endpoint => endpoint === 'check_api.php' ? lightApproval : null);
-    app.checkPanelSession();
-    assert.equal(app.storage.has('ytmod_offline_since'), false);
-    assert.equal(app.storage.get('ytmod_sync_ts'), String((start + 5 * day) / 1000));
-    app.advance(2 * day);
-    assert.equal(app.authorized(), true);
-    app.replies(() => null);
-    app.checkPanelSession();
-    assert.equal(app.storage.get('ytmod_offline_since'), String(start + 7 * day));
+test('a successful login resets the outage and runs no periodic panel requests', () => {
+    const offline = client(storedAccount());
+    offline.startLogin();
+    offline.advance(5 * day);
+    assert.equal(offline.storage.get('ytmod_offline_since'), String(start));
+
+    const resumed = client(offline.storage, start + 5 * day);
+    resumed.replies(endpoint => endpoint === 'check_api.php' ? lightApproval : approved);
+    resumed.startLogin();
+    assert.deepEqual(resumed.calls.map(url => url.pathname.split('/').pop()), ['check_api.php', 'player_api.php']);
+    assert.equal(resumed.storage.has('ytmod_offline_since'), false);
+    assert.equal(resumed.storage.get('ytmod_sync_ts'), String((start + 5 * day) / 1000));
+    resumed.advance(700);
+    resumed.advance(2 * day);
+    assert.equal(resumed.authorized(), true);
+    assert.equal(resumed.calls.length, 2);
+
+    const secondOutage = client(resumed.storage, start + 7 * day);
+    secondOutage.startLogin();
+    assert.equal(secondOutage.storage.get('ytmod_offline_since'), String(start + 7 * day));
 });
 
 test('a new account or mismatched local credentials cannot sign in without the panel', () => {
@@ -184,14 +194,12 @@ test('a new account or mismatched local credentials cannot sign in without the p
 
 test('a definite account denial closes the session without using the allowance', () => {
     const app = client(storedAccount());
-    app.replies(() => approved);
-    app.startLogin();
-    app.advance(700);
     app.replies(endpoint => endpoint === 'check_api.php'
         ? { http: 200, json: { auth: 0, status: 'Expired' } }
         : null);
-    app.checkPanelSession();
+    app.startLogin();
     assert.equal(app.authorized(), false);
+    assert.equal(app.calls.length, 1);
     assert.equal(app.storage.get('ytmod_logged_in'), '0');
     assert.match(app.status(), /Cuenta vencida/);
     assert.equal(app.storage.has('ytmod_offline_since'), false);
@@ -199,19 +207,32 @@ test('a definite account denial closes the session without using the allowance',
 
 test('tries the backup on an invalid check response and never counts an HTTP error as approval', () => {
     const app = client(storedAccount());
-    app.replies(() => approved);
-    app.startLogin();
-    app.advance(700);
     app.replies((endpoint, host) => endpoint === 'check_api.php'
         ? host === 'musicmod.club' ? lightApproval : { http: 200, json: {} }
-        : null);
-    app.checkPanelSession();
-    assert.equal(app.calls.at(-1).hostname, 'musicmod.club');
+        : approved);
+    app.startLogin();
+    assert.equal(app.calls[1].hostname, 'musicmod.club');
+    assert.equal(app.calls[1].pathname, '/youtube/panel/api/check_api.php');
     assert.equal(app.storage.has('ytmod_offline_since'), false);
 
-    app.replies(endpoint => endpoint === 'check_api.php'
+    const offline = client(app.storage);
+    offline.replies(endpoint => endpoint === 'check_api.php'
         ? { http: 503, json: { auth: 1, status: 'Active' } }
         : null);
-    app.checkPanelSession();
-    assert.ok(app.storage.has('ytmod_offline_since'));
+    offline.startLogin();
+    assert.ok(offline.storage.has('ytmod_offline_since'));
+    assert.deepEqual(offline.calls.map(url => url.pathname.split('/').pop()), ['check_api.php', 'check_api.php']);
+});
+
+test('a saved account still requires full device authorization when the panel responds', () => {
+    const app = client(storedAccount());
+    app.replies(endpoint => endpoint === 'check_api.php' ? lightApproval : {
+        http: 200,
+        json: { user_info: { auth: 0, message: 'Dispositivo no autorizado' } },
+    });
+    app.startLogin();
+    assert.equal(app.authorized(), false);
+    assert.equal(app.storage.get('ytmod_logged_in'), '0');
+    assert.match(app.status(), /Dispositivo no autorizado/);
+    assert.equal(app.storage.has('ytmod_offline_since'), false);
 });
